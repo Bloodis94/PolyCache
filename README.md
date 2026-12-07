@@ -16,8 +16,9 @@ The first engine that uses it is `strata-poly` from [PolyStrata](https://github.
 Tiel Coder 35B-A3B (architecture `qwen35moe`: 10 attention layers and 30 recurrent GDN layers) on a 16 GB Tesla V100.
 
 > **Status: proof of concept, `v0.1.0-poc`.** The block cache and `BlockResume` (replay and anchors) are covered by
-> tests without a GPU and were measured inside `strata-poly` on one machine. Tree successor prefetch is implemented,
-> unit-tested without a GPU, and not measured yet.
+> tests without a GPU and were measured inside `strata-poly` on one machine; the block cache was also measured inside
+> the `strata` engine on the same machine. Tree successor prefetch is implemented, unit-tested without a GPU, and
+> measured once, on one machine.
 
 ---
 
@@ -30,6 +31,8 @@ PolyCache is a vibe-coding experiment by Alessandro Pirastru, who has not writte
   `Assisted-by` trailers (Claude Opus 5.5 in every commit so far).
 - The author validated it through the [measurements](#measurements) below, taken on one machine, not through a
   line-by-line review. A line-by-line review by a C++ developer has not happened yet.
+- The author has used the block cache as his daily setup for about a week, for chat through Open WebUI and for
+  Claude Code sessions. That is experience, not a measurement.
 
 Treat it as a proof of concept.
 
@@ -46,7 +49,7 @@ Treat it as a proof of concept.
 - [Implementation](#implementation)
 - [Engine side: `BlockResume`](#engine-side-blockresume)
 - [Tree successor prefetch](#tree-successor-prefetch)
-- [Integration with strata-poly](#integration-with-strata-poly)
+- [Integration with the engines](#integration-with-the-engines)
 - [Measurements](#measurements)
 - [Build and test](#build-and-test)
 - [Known limits and roadmap](#known-limits-and-roadmap)
@@ -92,8 +95,8 @@ Any engine can use it, provided it can save and load its own KV rows.
 
 ## Where it sits: RAM ↔ disk, not VRAM
 
-The VRAM ↔ RAM tier is the engines' own. Both PolyStrata engines already stream K/V between pinned host RAM and a
-VRAM window with `--kv-resident N`:
+The VRAM ↔ RAM tier is the engines' own. Both engines, `strata-poly` and `strata`, already stream K/V between pinned
+host RAM and a VRAM window with `--kv-resident N`:
 
 - `strata-poly` keeps a ring of the last N rows in VRAM plus two alternating staging buffers of up to 8192 rows: the
   next chunk is copied host→device while the current one is computed, and the pieces are merged exactly;
@@ -168,7 +171,7 @@ never in the tree), so that conversations taking turns, and the same request sen
 | Integrity | not checked | checksum per block and per record; a damaged block leaves the tree |
 | Separation from the engine | part of the engine | abstract interface with no engine type, replaceable |
 | Different models or settings | one cache per process | separate folders per compatibility key, side by side |
-| Prefetch | none | the most recently used continuation below the sequence's end, from disk to RAM (optional, not measured yet) |
+| Prefetch | none | the most recently used continuation below the sequence's end, from disk to RAM (optional, measured once) |
 
 ---
 
@@ -348,7 +351,8 @@ way taken, the counts and the times.
 
 ## Tree successor prefetch
 
-**Status: implemented, unit-tested without a GPU, not measured yet.**
+**Status: implemented, unit-tested without a GPU, measured once, on one machine** (in the `strata` engine, one run
+per arm: see [Qwen4 on the strata engine](#qwen4-on-the-strata-engine)).
 
 **Purpose.** On an HDD-backed tree, the continuation of a path that was used before (a branch revisited, a
 conversation resumed from an earlier point, a shared long prefix) is in RAM before the next request needs it,
@@ -397,9 +401,11 @@ conversation taken back to an earlier point finds the path it left in RAM again.
 
 ---
 
-## Integration with strata-poly
+## Integration with the engines
 
-In PolyStrata the integration lives in `engine/src/poly/`:
+### `strata-poly` (PolyStrata branches)
+
+In PolyStrata the `strata-poly` hook lives in `engine/src/poly/`:
 
 - branch `exp/block-cache`, the one every measurement below was taken with;
 - branch `custom-kv-cache` of the fork, the same work on top of upstream `main` without the local V100 patches.
@@ -432,13 +438,24 @@ strata-poly ... --block-cache DIR [--block-cache-mib N] [--block-cache-disk-mib 
 - **Exclusions**: `--pinned-session`, `--pin-dir`, images, and session files (`SAVE`/`RESTORE`). Without
   `--block-cache` the engine's behavior does not change.
 
+### `strata` (a Strata branch)
+
+The hook for the `strata` engine lives in the Strata repository, branch `poc/polycache-block-cache`, which vendors
+PolyCache at `v0.1.0-poc`. It uses the cache (`KvCacheProvider`, `BlockCache`) with a resume tracker of its own
+(`BlockTrack`), not `BlockResume`, and blocks go to the cache after the answer, on the serve thread. Its options include
+`--block-cache DIR`, `--block-cache-mib N`, `--block-cache-disk-mib N` and `--block-prefetch-tokens N` (after each
+request, the blocks of up to N tokens below the sequence's end go to RAM; 8192 tokens = 64 blocks). Commit
+`f7cf5a1f7` on that branch makes its resume ask the cache and the anchors also when a prompt continues the live
+session, and take the way that reads the fewest tokens.
+
 ---
 
 ## Measurements
 
 All measurements come from one machine: Tesla V100-SXM2 16 GB, 12 vCPU, 98 GB RAM, mechanical HDD, CUDA 12.9. On this
 VM, GPU→host copies run at 3.3 GB/s and host→GPU copies at 13 GB/s. Engine: `strata-poly` with the block cache
-(branch `exp/block-cache`). Prefetch is not part of any measurement below.
+(branch `exp/block-cache`), except in [Qwen4 on the strata engine](#qwen4-on-the-strata-engine), which also holds the
+only prefetch measurement.
 
 "Limit" means: the tokens read again stay within `new tokens + 127 + K`, with K = 128.
 
@@ -451,6 +468,7 @@ VM, GPU→host copies run at 3.3 GB/s and host→GPU copies at 13 GB/s. Engine: 
 | Qwen3.6-35B-A3B Uncensored Heretic | Q4_K_M | 20,480 B | 65,863,680 B | yes | 7/7 | not measured |
 | Clover-35B-A3B-Preview Uncensored | AD-Q4_K-IQ4_XS | 20,480 B | 65,863,680 B | yes (model later deleted) | 7/7 | 38/38; no stall > 0.15 s |
 | LFM2.5-24B-A2B Uncensored | — | 20,480 B | 491,520 B | yes, with anchors and batch | 8/8 | prompt 188.7 → **124.0 s** (−34%) |
+| Qwen4-35B-A3B (`strata` engine) | UD-Q3_K_XL | 11,840 B | — | yes, RAM and HDD tiers, prefetch | not measured | prompt 312.8 → **126.3 s** |
 
 ### Tiel Coder 35B-A3B: quality of a replay resume, by K
 
@@ -554,6 +572,84 @@ Two agents at once (`two_agents.py`, 400-token answers, steady state):
 - The cache does not change decode speed.
 - The anchor at `turn_at` costs 5–9% of prefill, hence the default `--block-state-turn 0`.
 
+### Qwen4 on the strata engine
+
+Qwen4-35B-A3B UD-Q3_K_XL on the `strata` engine (`strata 0.1.75.2`), Strata branch `poc/polycache-block-cache`,
+2026-12-07, on the same machine (its HDD is a virtual disk, which the VM host may cache). The arms share the binary
+and every other argument, the production configuration's:
+
+- classic: the engine's own conversation cache (no `--block-cache`);
+- block, RAM tier: `--block-cache-mib 8192 --block-cache-disk-mib 0`;
+- block, HDD tier: `--block-cache-disk-mib 16384`;
+- block, HDD tier + prefetch: the same plus `--block-prefetch-tokens 8192`.
+
+Every number is from one run. The block cache's trace, branch and prefetch numbers come from the branch at `f7cf5a1f7`;
+the classic cache's from the binary before it (`a96f45a12`; not repeated, since the fix changes nothing without
+`--block-cache`); the restart table from `a96f45a12`.
+
+**Claude Code trace replay** (43 real requests replayed as 102: the 43, the 43 again, then 8 main / classifier pairs;
+`max_tokens` 8; 1,645,688 prompt tokens in each of passes 1 and 2, 745,680 in pass 3; 0 HTTP errors in either arm):
+
+| Pass | Classic: read / prompt s / wall s | Classic: TTFT median / max s | Block cache, RAM tier: read / prompt s / wall s | Block cache: TTFT median / max s |
+| --- | --- | --- | --- | --- |
+| 1 | 264,177 / 171.1 / 177.3 | 0.85 / 29.52 | 203,336 / 93.3 / 99.6 | 0.83 / 22.16 |
+| 2 | 151,920 / 129.2 / 135.3 | 0.78 / 24.66 | **7,928 / 23.4** / 29.3 | **0.55 / 0.84** |
+| 3 | 16,312 / 12.5 / 14.7 | 0.20 / 10.27 | 3,280 / 9.6 / 11.6 | 0.67 / 0.69 |
+| Whole plan | 432,409 tokens, 312.8 s of prompt | | 214,544 tokens, 126.3 s of prompt, 140.6 s wall | |
+
+- No request spent more than 0.5 s outside prompt and decode in either arm (at most 0.105 s classic, 0.122 s block
+  cache).
+- Block cache ways over the 102 requests: replay 94, live 4, anchor 1, fresh 3.
+
+**Same document, another question** (a branch on a 12K-token document; the classic cache has no checkpoint inside the
+first user message):
+
+| Case | Classic: read / prompt ms / TTFT s | Block cache, RAM tier: read / prompt ms / TTFT s |
+| --- | --- | --- |
+| other question | 12,072 / 4515.7 / 4.550 | 168 / 436.5 / 0.481 |
+| third question | 12,070 / 4512.0 / 4.546 | 166 / 437.0 / 0.480 |
+
+With three conversations taking turns, both caches keep each one: 19–22 tokens read per turn in both.
+
+**Restart from the HDD tier** (the engine stopped and started again, the block files dropped from the guest page cache
+before the start; the VM host's cache was not dropped). The classic cache keeps nothing across a restart; the block
+cache reads its index at start (`625 blocks on disk (903.3 MiB) read from the index in 13.4 ms`) and every
+conversation resumes from it:
+
+| Request after the restart | Classic: read / prompt ms | Block cache, HDD tier: blocks (load ms), read / prompt ms |
+| --- | --- | --- |
+| conversation A, 2nd turn | 12,214 / 4546.0 | 94 (376.6), 181 / 905.5 |
+| conversation B, last turn | 20,362 / 7286.2 | 158 (416.9), 137 / 770.6 |
+| conversation C, last turn | 30,217 / 10640.3 | 235 (849.8), 136 / 1220.8 |
+
+**Same expert slots, same speed.** In every arm the engine reports 6345 expert slots in 9.31 GiB of VRAM and 883 MiB of
+VRAM free with everything loaded: both caches live in host RAM, neither takes VRAM. On fresh prompts of 4K to 128K
+tokens (3 repetitions each) the decode ranges of the two arms overlap at every size, and no decode difference shows;
+the block cache's prefill medians are 0.2–1.3% higher.
+
+**The classic cache's background spills.** Over the same runs the classic cache made 31 background spills to its SSD
+tier (here the HDD), 1777.6–26280.5 ms each (median 7119.7 ms), written while the next requests ran, and 8 reads back
+from it (e.g. 63752 tokens in 19436.4 ms). The block cache with its RAM tier only (`--block-cache-disk-mib 0`) writes
+nothing to disk.
+
+**First prefetch measurement** (one run per arm). Conversation D: turn 1 on an 8K document (8059 tokens), turn 2 adds a
+16K document (24148 tokens); both are in the HDD tier. After a cold restart (block files dropped from the guest page
+cache), D's turn 1 is sent again with 1 new token, then, after a 3 s pause, D's turn 2: a short request, then a long one
+whose blocks the cache holds.
+
+| Run | D's turn 2: way (blocks, load ms) | Read | Prompt ms | TTFT s |
+| --- | --- | ---: | ---: | ---: |
+| before the engine-side fix, HDD tier | live | 16,089 | 5800.4 | 5.882 |
+| before the fix, HDD tier + prefetch | live | 16,089 | 5801.7 | 5.884 |
+| after the fix (`f7cf5a1f7`), HDD tier | replay (187, 487.9) | 212 | 1026.1 | 1.110 |
+| after the fix, HDD tier + prefetch | replay (187, 209.7) | 212 | 751.7 | 0.836 |
+
+- Before the fix, the engine's resume took the live session whenever the prompt continued it, without asking the
+  cache: turn 2 read again 16,089 tokens the cache held, and the 64 blocks the prefetch brought went unused.
+- After the fix, turn 2 reads 212 tokens. With `--block-prefetch-tokens 8192` the blocks of turn 2 past turn 1 came to
+  RAM during the 3 s pause, and loading the 187 blocks took 209.7 ms instead of 487.9 ms (prompt 751.7 vs 1026.1 ms).
+  This is the one prefetch measurement so far.
+
 ---
 
 ## Build and test
@@ -626,12 +722,25 @@ Layout:
   hypothesis of I/O contention between the cache's writer and the Python server is not proven.
 - **Limited validation.** Replay quality is measured on few models and question sets. On other hybrid architectures
   it should be measured again before trusting the default K = 128.
-- **Prefetch.** Not measured. It shares the disk with the writer. `commit_slot()` (batch) does not ask for a
-  prefetch, and `strata-poly` does not enable it yet.
+- **Prefetch.** Measured once, on one machine (the `strata` engine, one run per arm). It shares the disk with the
+  writer. In `BlockResume`, `commit_slot()` (batch) does not ask for a prefetch, and `strata-poly` does not enable it
+  yet.
+- **`BlockResume` and the live sequence.** `resume()` takes the extend way, without asking the cache, whenever the
+  prompt starts with the whole live sequence (prompt and fed answer). When the cache holds a longer prefix of such a
+  prompt, the rest is read instead of loaded. The `strata` engine's own tracker had a shortcut of this kind and was
+  fixed on its branch (`f7cf5a1f7`, see [Qwen4 on the strata engine](#qwen4-on-the-strata-engine)); `BlockResume`
+  here is unchanged.
+- **Exact repeat slower than a conversation cache.** In the `strata` engine, the same request sent again reads 197
+  tokens (prompt 460.3 ms; 533.6 ms with `f7cf5a1f7`) where the classic conversation cache reads 5 (25.2 ms), and a
+  conversation with no anchor left reads 265 tokens instead of 21.
+- **Puts after the answer in the `strata` engine.** Its hook puts the blocks after `DONE`, on the serve thread: about
+  1.1–1.2 ms a block, up to 1165.7 ms after a fresh 128K prompt (1002 blocks). A request that arrives within that time
+  waits for it. (`strata-poly` puts blocks during the read.)
 
 **Next steps**
 
-- Measure prefetch on the HDD, with `set_prefetch_blocks(64)` in `strata-poly`.
+- Measure prefetch further, and in `strata-poly` with `set_prefetch_blocks(64)`.
+- Let `BlockResume` weigh the cache against the live sequence, as the `strata` engine's hook does since `f7cf5a1f7`.
 - Eviction from disk with a per-node temperature (recency, frequency, number of branches through it).
 - Warming up at start the branches that were hot at exit.
 - Row compression (q8/q4), to be measured against quality.
