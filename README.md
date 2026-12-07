@@ -444,9 +444,12 @@ The hook for the `strata` engine lives in the Strata repository, branch `poc/pol
 PolyCache at `v0.1.0-poc`. It uses the cache (`KvCacheProvider`, `BlockCache`) with a resume tracker of its own
 (`BlockTrack`), not `BlockResume`, and blocks go to the cache after the answer, on the serve thread. Its options include
 `--block-cache DIR`, `--block-cache-mib N`, `--block-cache-disk-mib N` and `--block-prefetch-tokens N` (after each
-request, the blocks of up to N tokens below the sequence's end go to RAM; 8192 tokens = 64 blocks). Commit
-`f7cf5a1f7` on that branch makes its resume ask the cache and the anchors also when a prompt continues the live
-session, and take the way that reads the fewest tokens.
+request, the blocks of up to N tokens below the sequence's end go to RAM; 8192 tokens = 64 blocks).
+
+- **Compatibility key.** The block cache's key is the engine's own identity for saved state, computed at start.
+- **Resume rule.** Exact states come first: the live session, the engine's turn checkpoints and the anchors. A replay
+  from the cache's blocks is taken only when it saves more than K + 128 tokens (256 with `--replay-tokens 128`) over
+  the best exact state. The cache and the anchors are asked also when a prompt continues the live session.
 
 ---
 
@@ -468,7 +471,7 @@ only prefetch measurement.
 | Qwen3.6-35B-A3B Uncensored Heretic | Q4_K_M | 20,480 B | 65,863,680 B | yes | 7/7 | not measured |
 | Clover-35B-A3B-Preview Uncensored | AD-Q4_K-IQ4_XS | 20,480 B | 65,863,680 B | yes (model later deleted) | 7/7 | 38/38; no stall > 0.15 s |
 | LFM2.5-24B-A2B Uncensored | — | 20,480 B | 491,520 B | yes, with anchors and batch | 8/8 | prompt 188.7 → **124.0 s** (−34%) |
-| Qwen4-35B-A3B (`strata` engine) | UD-Q3_K_XL | 11,840 B | — | yes, RAM and HDD tiers, prefetch | not measured | prompt 312.8 → **126.3 s** |
+| Qwen4-35B-A3B (`strata` engine) | UD-Q3_K_XL | 11,840 B | — | yes, RAM and HDD tiers, prefetch | not measured | prompt 245.0 → **120.2 s** |
 
 ### Tiel Coder 35B-A3B: quality of a replay resume, by K
 
@@ -574,81 +577,87 @@ Two agents at once (`two_agents.py`, 400-token answers, steady state):
 
 ### Qwen4 on the strata engine
 
-Qwen4-35B-A3B UD-Q3_K_XL on the `strata` engine (`strata 0.1.75.2`), Strata branch `poc/polycache-block-cache`,
-2026-12-07, on the same machine (its HDD is a virtual disk, which the VM host may cache). The arms share the binary
-and every other argument, the production configuration's:
+Qwen4-35B-A3B UD-Q3_K_XL on the `strata` engine (`strata 0.1.75.2`). Every number in this section comes from one
+build, Strata branch `poc/polycache-block-cache` at `0891865b7` (q4_lite geometry), run on 2026-12-07 from 18:25 to
+18:58 UTC on the same machine (its hard disk is a virtual disk, which the VM host may cache), one run of each request.
+The arms share that binary and every other argument, the production configuration's:
 
 - classic: the engine's own conversation cache (no `--block-cache`);
 - block, RAM tier: `--block-cache-mib 8192 --block-cache-disk-mib 0`;
-- block, HDD tier: `--block-cache-disk-mib 16384`;
+- block, HDD tier: `--block-cache-mib 8192 --block-cache-disk-mib 16384`;
 - block, HDD tier + prefetch: the same plus `--block-prefetch-tokens 8192`.
 
-Every number is from one run. The block cache's trace, branch and prefetch numbers come from the branch at `f7cf5a1f7`;
-the classic cache's from the binary before it (`a96f45a12`; not repeated, since the fix changes nothing without
-`--block-cache`); the restart table from `a96f45a12`.
-
 **Claude Code trace replay** (43 real requests replayed as 102: the 43, the 43 again, then 8 main / classifier pairs;
-`max_tokens` 8; 1,645,688 prompt tokens in each of passes 1 and 2, 745,680 in pass 3; 0 HTTP errors in either arm):
+`max_tokens` 8; 0 HTTP errors in either arm):
 
 | Pass | Classic: read / prompt s / wall s | Classic: TTFT median / max s | Block cache, RAM tier: read / prompt s / wall s | Block cache: TTFT median / max s |
 | --- | --- | --- | --- | --- |
-| 1 | 264,177 / 171.1 / 177.3 | 0.85 / 29.52 | 203,336 / 93.3 / 99.6 | 0.83 / 22.16 |
-| 2 | 151,920 / 129.2 / 135.3 | 0.78 / 24.66 | **7,928 / 23.4** / 29.3 | **0.55 / 0.84** |
-| 3 | 16,312 / 12.5 / 14.7 | 0.20 / 10.27 | 3,280 / 9.6 / 11.6 | 0.67 / 0.69 |
-| Whole plan | 432,409 tokens, 312.8 s of prompt | | 214,544 tokens, 126.3 s of prompt, 140.6 s wall | |
+| 1 | 264,199 / 114.0 / 120.3 | 0.82 / 22.55 | 200,520 / 90.2 / 96.5 | 0.65 / 22.57 |
+| 2 | 151,898 / 119.9 / 126.2 | 0.80 / 18.22 | **7,907 / 20.3** / 26.3 | **0.53 / 0.82** |
+| 3 | 64 / 11.1 / 13.4 | 0.21 / 5.10 | 3,280 / 9.7 / 11.6 | 0.67 / 0.70 |
+| all 102 | 416,161 / 245.0 / 259.9 | 0.76 / 22.55 | **211,707 / 120.2** / 134.4 | 0.59 / 22.57 |
 
-- No request spent more than 0.5 s outside prompt and decode in either arm (at most 0.105 s classic, 0.122 s block
+- No request spent more than 0.5 s outside prompt and decode in either arm (at most 0.123 s classic, 0.124 s block
   cache).
-- Block cache ways over the 102 requests: replay 94, live 4, anchor 1, fresh 3.
+- Block cache ways over the 102 requests: replay 57, checkpoint 33, live 6, anchor 3, fresh 3. The 57 replays started
+  from a rebuilt state; whether their answers equal those from an exact state was not measured.
 
-**Same document, another question** (a branch on a 12K-token document; the classic cache has no checkpoint inside the
-first user message):
+**Reuse** (the classic cache against the block cache's RAM tier):
 
-| Case | Classic: read / prompt ms / TTFT s | Block cache, RAM tier: read / prompt ms / TTFT s |
+| Case | Classic: read / prompt ms / TTFT s | Block cache: way (blocks, load ms), read / prompt ms / TTFT s |
 | --- | --- | --- |
-| other question | 12,072 / 4515.7 / 4.550 | 168 / 436.5 / 0.481 |
-| third question | 12,070 / 4512.0 / 4.546 | 166 / 437.0 / 0.480 |
+| the same 16K prompt again | 5 / 25.6 / 0.058 | checkpoint, 5 / 26.5 / 0.060 |
+| A's document, another question | 12,072 / 5637.8 / 5.681 | replay (93, 77.3), 167 / 424.5 / 0.470 |
+| A's document, a third question | 12,070 / 4568.3 / 4.612 | checkpoint, 165 / 343.5 / 0.387 |
 
-With three conversations taking turns, both caches keep each one: 19–22 tokens read per turn in both.
+- The classic cache has no checkpoint inside the first user message, so a branch on the same document reads it again.
+- Three conversations taking turns (A, B, C): the classic cache reads 19–22 tokens a turn. The block cache reads 19–22
+  on the turns that find an anchor; C's second turn went by a replay (264 tokens) in both block arms, and B's second
+  turn went by a replay (246 tokens) in the RAM arm where the HDD arm found B's anchor (21).
 
 **Restart from the HDD tier** (the engine stopped and started again, the block files dropped from the guest page cache
 before the start; the VM host's cache was not dropped). The classic cache keeps nothing across a restart; the block
-cache reads its index at start (`625 blocks on disk (903.3 MiB) read from the index in 13.4 ms`) and every
+cache reads its index at start (`814 blocks on disk (1176.5 MiB) read from the index in 0.6 ms`) and every
 conversation resumes from it:
 
-| Request after the restart | Classic: read / prompt ms | Block cache, HDD tier: blocks (load ms), read / prompt ms |
+| Request after the restart | Classic: read / prompt ms | Block cache, HDD tier: way (blocks, load ms), read / prompt ms |
 | --- | --- | --- |
-| conversation A, 2nd turn | 12,214 / 4546.0 | 94 (376.6), 181 / 905.5 |
-| conversation B, last turn | 20,362 / 7286.2 | 158 (416.9), 137 / 770.6 |
-| conversation C, last turn | 30,217 / 10640.3 | 235 (849.8), 136 / 1220.8 |
+| conversation A, 2nd turn | 12,214 / 4532.2 | replay (94, 307.3), 181 / 822.8 |
+| conversation A, 4th turn | 300 / 420.6 | checkpoint, 300 / 421.2 |
+| conversation B, last turn | 20,362 / 7316.1 | replay (158, 398.2), 137 / 769.8 |
+| conversation C, last turn | 30,217 / 10623.4 | replay (235, 499.5), 136 / 859.1 |
 
-**Same expert slots, same speed.** In every arm the engine reports 6345 expert slots in 9.31 GiB of VRAM and 883 MiB of
-VRAM free with everything loaded: both caches live in host RAM, neither takes VRAM. On fresh prompts of 4K to 128K
-tokens (3 repetitions each) the decode ranges of the two arms overlap at every size, and no decode difference shows;
-the block cache's prefill medians are 0.2–1.3% higher.
+A's 4th turn goes on from the engine's checkpoint (300 tokens, exact) rather than a replay that would read 220: the
+replay would save 80 tokens, less than the 256 a replay must save over an exact state.
 
-**The classic cache's background spills.** Over the same runs the classic cache made 31 background spills to its SSD
-tier (here the HDD), 1777.6–26280.5 ms each (median 7119.7 ms), written while the next requests ran, and 8 reads back
-from it (e.g. 63752 tokens in 19436.4 ms). The block cache with its RAM tier only (`--block-cache-disk-mib 0`) writes
-nothing to disk.
+**Start-up, expert slots, speed.**
 
-**First prefetch measurement** (one run per arm). Conversation D: turn 1 on an 8K document (8059 tokens), turn 2 adds a
-16K document (24148 tokens); both are in the HDD tier. After a cold restart (block files dropped from the guest page
-cache), D's turn 1 is sent again with 1 new token, then, after a 3 s pause, D's turn 2: a short request, then a long one
-whose blocks the cache holds.
+- Warm starts take 14.26–14.67 s with the block cache and 14.51 s without: the compatibility key shows no cost above
+  the spread of the starts.
+- In every arm the engine reports 6345 expert slots in 9.31 GiB of VRAM and 883 MiB of VRAM free with everything
+  loaded: both caches live in host RAM, neither takes VRAM.
+- On fresh prompts of 4K to 128K tokens (3 runs each) the decode ranges of the two arms overlap at every size: no
+  decode difference. The block cache's prefill medians are 0.1–2.3% higher.
 
-| Run | D's turn 2: way (blocks, load ms) | Read | Prompt ms | TTFT s |
-| --- | --- | ---: | ---: | ---: |
-| before the engine-side fix, HDD tier | live | 16,089 | 5800.4 | 5.882 |
-| before the fix, HDD tier + prefetch | live | 16,089 | 5801.7 | 5.884 |
-| after the fix (`f7cf5a1f7`), HDD tier | replay (187, 487.9) | 212 | 1026.1 | 1.110 |
-| after the fix, HDD tier + prefetch | replay (187, 209.7) | 212 | 751.7 | 0.836 |
+**The classic cache's background writes.** Over the same runs the classic cache made 37 background writes to its SSD
+tier (here the hard disk), 2011.9–41146.5 ms each (median 6688.8 ms), while the next requests ran, and 7 reads back
+from it, up to 13750.4 ms. The block cache with its RAM tier only writes nothing to disk. The classic arm's fresh
+reads were slower than the block arms' on the same prompts (16K: 6712.3 vs 5761.7 ms; 30K: 12556.4 vs 10639.8 ms)
+while its background writes ran; that was not measured apart.
 
-- Before the fix, the engine's resume took the live session whenever the prompt continued it, without asking the
-  cache: turn 2 read again 16,089 tokens the cache held, and the 64 blocks the prefetch brought went unused.
-- After the fix, turn 2 reads 212 tokens. With `--block-prefetch-tokens 8192` the blocks of turn 2 past turn 1 came to
-  RAM during the 3 s pause, and loading the 187 blocks took 209.7 ms instead of 487.9 ms (prompt 751.7 vs 1026.1 ms).
-  This is the one prefetch measurement so far.
+**Prefetch** (one run per arm). Conversation D: turn 1 on an 8K document (8059 tokens), turn 2 adds a 16K document
+(24148 tokens); both were read once into the HDD tier. After a cold restart (block files dropped from the guest page
+cache), D's turn 1 is sent again with 1 new token, then, after a 3 s pause, D's turn 2: a short request, then a long
+one whose blocks the cache holds.
+
+| Arm | D's turn 2: way (blocks, load ms) | Read / reused | Prompt ms | TTFT s |
+| --- | --- | --- | ---: | ---: |
+| HDD tier | replay (125, 263.1) | 212 / 23,936 | 683.8 | 0.755 |
+| HDD tier + prefetch | replay (125, 178.0) | 212 / 23,936 | 597.9 | 0.667 |
+
+Turn 2 loads only the 125 blocks above the live session turn 1 left (62 whole blocks). With the prefetch, 64 of them
+were in RAM before turn 2 came: block load 178.0 instead of 263.1 ms, prompt 597.9 instead of 683.8 ms. This is the one
+prefetch measurement so far.
 
 ---
 
@@ -727,20 +736,22 @@ Layout:
   yet.
 - **`BlockResume` and the live sequence.** `resume()` takes the extend way, without asking the cache, whenever the
   prompt starts with the whole live sequence (prompt and fed answer). When the cache holds a longer prefix of such a
-  prompt, the rest is read instead of loaded. The `strata` engine's own tracker had a shortcut of this kind and was
-  fixed on its branch (`f7cf5a1f7`, see [Qwen4 on the strata engine](#qwen4-on-the-strata-engine)); `BlockResume`
-  here is unchanged.
-- **Exact repeat slower than a conversation cache.** In the `strata` engine, the same request sent again reads 197
-  tokens (prompt 460.3 ms; 533.6 ms with `f7cf5a1f7`) where the classic conversation cache reads 5 (25.2 ms), and a
-  conversation with no anchor left reads 265 tokens instead of 21.
-- **Puts after the answer in the `strata` engine.** Its hook puts the blocks after `DONE`, on the serve thread: about
-  1.1–1.2 ms a block, up to 1165.7 ms after a fresh 128K prompt (1002 blocks). A request that arrives within that time
-  waits for it. (`strata-poly` puts blocks during the read.)
+  prompt, the rest is read instead of loaded. The `strata` engine's own tracker had a shortcut of this kind, fixed on
+  its branch (it asks the cache and the anchors also when a prompt continues the live session); `BlockResume` here is
+  unchanged.
+- **Writes after the answer in the `strata` engine.** Its hook writes the blocks to the cache after `DONE`, on the serve
+  thread: up to 1126.2 ms after a fresh 128K prompt (1002 blocks). A request that arrives within that time waits for
+  it. (`strata-poly` puts blocks during the read.)
+- **Missed anchors.** An anchor serves a turn only when the answer the client sends back tokenizes to the engine's own
+  tokens and the anchor is among the ones kept. In the `strata` engine one turn took a replay (246 tokens) in one arm
+  where the other arm found the anchor (21).
+- **Answers after a replay.** In the `strata` engine's trace replay, 57 of the 102 requests started from a rebuilt
+  state; whether their answers equal those from an exact state was not measured.
 
 **Next steps**
 
 - Measure prefetch further, and in `strata-poly` with `set_prefetch_blocks(64)`.
-- Let `BlockResume` weigh the cache against the live sequence, as the `strata` engine's hook does since `f7cf5a1f7`.
+- Let `BlockResume` weigh the cache against the live sequence, as the `strata` engine's hook does.
 - Eviction from disk with a per-node temperature (recency, frequency, number of branches through it).
 - Warming up at start the branches that were hot at exit.
 - Row compression (q8/q4), to be measured against quality.
