@@ -1,16 +1,20 @@
 // BlockResume (block_resume.hpp) without a GPU: a fake engine whose recurrent state is a hash of every token read
 // (so an exact state is told from a rebuilt one) and whose rows are a function of token and place, driven by the
-// calls Session::generate() makes.  Checks the ways resume() takes and that a resume from an anchor gives the
-// state and the rows a read from the start would.  block_resume_test [DIR] (default /dev/shm/block_resume_test).
+// calls Session::generate() makes.  Checks the ways resume() takes, that a resume from an anchor gives the state
+// and the rows a read from the start would, and the prefetch() commit() asks for.  block_resume_test [DIR] (default
+// /dev/shm/block_resume_test).
 
 #include "block_cache.hpp"
 #include "block_resume.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <random>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using namespace strata;
@@ -139,6 +143,38 @@ static std::unique_ptr<kvc::KvCacheProvider> cache(const std::string& dir) {
     std::string why;
     if (!c->describe({"fake", FakeEngine::kRow, 128}, why)) std::exit(2);
     return c;
+}
+
+// A provider that hands every call to another and records the prefetch() calls.
+struct Recorder : kvc::KvCacheProvider {
+    explicit Recorder(kvc::KvCacheProvider& p) : p(p) {}
+    bool describe(const kvc::Description& d, std::string& why) override { return p.describe(d, why); }
+    std::vector<kvc::BlockId> chain(const int32_t* ids, size_t n) const override { return p.chain(ids, n); }
+    size_t match(const int32_t* ids, size_t n) override { return p.match(ids, n); }
+    bool has(const kvc::BlockId& b) const override { return p.has(b); }
+    std::shared_ptr<kvc::Fetch> fetch(const std::vector<kvc::BlockId>& blocks) override { return p.fetch(blocks); }
+    void prefetch(const kvc::BlockId& from, size_t max_blocks) override {
+        calls.emplace_back(from, max_blocks);
+        p.prefetch(from, max_blocks);
+    }
+    void put(const kvc::BlockId& b, const kvc::BlockId& parent, uint32_t depth, uint8_t flags, kvc::Rows rows) override {
+        p.put(b, parent, depth, flags, std::move(rows));
+    }
+    void hint(const kvc::BlockId& b, const uint8_t* data, size_t n) override { p.hint(b, data, n); }
+    void flush() override { p.flush(); }
+    kvc::ProviderStats stats() const override { return p.stats(); }
+
+    kvc::KvCacheProvider& p;
+    std::vector<std::pair<kvc::BlockId, size_t>> calls;
+};
+
+// Waits until no prefetch() walk is pending; false after 10 s.
+static bool prefetch_idle(kvc::KvCacheProvider& c) {
+    for (int i = 0; i < 10000; ++i) {
+        if (c.stats().prefetch_queued == 0) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
 }
 
 int main(int argc, char** argv) {
@@ -353,6 +389,46 @@ int main(int argc, char** argv) {
         Result r = request(e, b, cat(cat(cat(a, ra.answer), USER), ASSIST), 0, 5, 3);
         CHECK(std::string(r.way) == "replay" || std::string(r.way) == "fresh");
         CHECK(r.rows_ok);
+    }
+
+    // ---- set_prefetch_blocks(): after a request, commit() asks the cache to prefetch below the last whole block of
+    // the live sequence.  A conversation taken back to an earlier point finds the path it went on along before in
+    // RAM again, though the RAM tier had let it go to disk.
+    {
+        FakeEngine e;
+        kvc::BlockCacheOptions o;
+        o.dir = root + "/prefetch";
+        o.ram_bytes = 8 * 128 * FakeEngine::kRow;   // 8 blocks in RAM
+        o.disk_bytes = 64ull << 20;
+        auto inner = kvc::make_block_cache(o);
+        std::string why;
+        CHECK(inner->describe({"fake", FakeEngine::kRow, 128}, why));
+        Recorder c(*inner);
+        BR b(e, c, 128, nullptr, 4, false);
+        const auto p = cat(doc(3000, 51), ASSIST);   // 23 whole blocks with its answer
+        request(e, b, p, 3000, 10, 1);
+        CHECK(c.calls.empty());   // set_prefetch_blocks(0), the default: none asked
+        c.flush();                // on disk; the RAM tier keeps the last 8 blocks put
+        b.set_prefetch_blocks(4);
+        const std::vector<int32_t> back(p.begin(), p.begin() + 1000);
+        Result r = request(e, b, back, 0, 5, 2);
+        CHECK(std::string(r.way) == "replay" && r.r == 999);   // from the live sequence's rows, no fetch
+        CHECK(r.rows_ok);
+        const auto live = c.chain(b.seq().data(), b.seq().size());   // 1004 tokens: 7 whole blocks, all p's
+        const auto pc = c.chain(p.data(), p.size());
+        CHECK(live.size() == 7);
+        CHECK(c.calls.size() == 1);
+        CHECK(!c.calls.empty() && c.calls[0].first == live.back() && c.calls[0].first == pc[6] &&
+              c.calls[0].second == 4);
+        CHECK(prefetch_idle(c));
+        CHECK(c.stats().prefetched == 4);   // p's blocks 7..10, from disk
+        const uint64_t disk0 = c.stats().fetch_disk;
+        auto f = c.fetch(std::vector<kvc::BlockId>(pc.begin() + 7, pc.begin() + 11));
+        for (size_t i = 0; i < 4; ++i) CHECK(f->wait(i) != nullptr);
+        CHECK(c.stats().fetch_disk == disk0);   // all four in RAM
+        // a live sequence shorter than a block: none asked
+        request(e, b, cat(doc(60, 52), ASSIST), 60, 5, 3);
+        CHECK(c.calls.size() == 1);
     }
 
     fs::remove_all(root);

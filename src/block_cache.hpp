@@ -4,6 +4,11 @@
 // shared trunk outlives its leaves); every block also goes to disk, in append-only segment files and an index, on
 // a thread of its own.  A block that leaves RAM stays on disk.  At start the index is read, not the rows.
 //
+// prefetch() runs on the fetcher's thread, after the fetches queued.  The child used most recently is the one with
+// the latest last use (more uses, then the larger id, among equals); last uses survive a restart through usage.bin.
+// A block a prefetch brings to RAM or finds there ranks for eviction as used at the prefetch() call, without that
+// counting as a use.
+//
 // Layout under DIR: <key>/index.bin (fixed records, each with its own checksum: a torn tail is cut at load),
 // <key>/seg-NNNNNN.dat (the rows, back to back), <key>/usage.bin (last use and use count, written at exit),
 // <key>/key.txt (the compatibility key in clear).  <key> is the first 64 bits of H(compatibility key) in hex, so

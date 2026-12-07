@@ -1,6 +1,6 @@
 // The block cache of block_cache.hpp.  Two threads of its own: the writer (put's disk half) and the fetcher (rows
-// from disk to RAM).  Neither ever holds the mutex while it does I/O, so match(), has(), put() and fetch() on the
-// request's thread wait for a map lookup at most.
+// from disk to RAM: the fetches, then the prefetches).  Neither ever holds the mutex while it does I/O, so match(),
+// has(), put(), fetch() and prefetch() on the request's thread wait for map work at most.
 
 #include "block_cache.hpp"
 
@@ -15,7 +15,9 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/resource.h>
@@ -122,6 +124,18 @@ struct Node {
     uint64_t off = 0, len = 0, sum = 0;
     uint64_t last_use = 0;
     uint32_t uses = 0;
+    uint64_t prefetched_at = 0;   // the clock of the latest prefetch() whose walk found or brought its rows in RAM
+};
+
+// The RAM tier's eviction order: the least recently used first, a prefetch counting as a use at its call, and the
+// deepest first among equals.
+using EvictKey = std::pair<uint64_t, int64_t>;
+EvictKey evict_key(const Node& n) { return {std::max(n.last_use, n.prefetched_at), -(int64_t) n.depth}; }
+
+struct PrefetchJob {
+    BlockId at;            // the walk goes on below this block
+    size_t left = 0;       // blocks still to walk
+    uint64_t stamp = 0;    // the clock at the prefetch() call
 };
 
 using Clock = std::chrono::steady_clock;
@@ -298,6 +312,16 @@ public:
         return f;
     }
 
+    void prefetch(const BlockId& from, size_t max_blocks) override {
+        if (max_blocks == 0) return;
+        {
+            std::lock_guard<std::mutex> l(m_);
+            if (!nodes_.count(from)) return;
+            pq_.push_back({from, max_blocks, ++clock_});
+        }
+        fcv_.notify_one();
+    }
+
     void put(const BlockId& b, const BlockId& parent, uint32_t depth, uint8_t flags, Rows rows) override {
         if (!rows || rows->size() != block_bytes_) return;
         {
@@ -312,6 +336,7 @@ public:
             n.len = block_bytes_;
             n.last_use = ++clock_;
             n.uses = 1;
+            if (!parent.null()) kids_[parent].push_back(b);
             ram_bytes_ += block_bytes_;
             if (disk_bytes_ + queued_bytes_ + block_bytes_ <= o_.disk_bytes) {
                 n.queued = true;
@@ -349,6 +374,7 @@ public:
         s.ram_bytes = ram_bytes_;
         s.disk_bytes = disk_bytes_;
         s.queued = wq_.size() + (writing_ ? 1 : 0);
+        s.prefetch_queued = pq_.size() + (prefetching_ ? 1 : 0);
         return s;
     }
 
@@ -384,19 +410,78 @@ private:
     // block not on disk yet (queued) stays; one that never will be (disk tier full, or a write failed) goes
     // altogether.
     void evict_locked() {
-        if (ram_bytes_ <= o_.ram_bytes) return;
-        std::vector<std::pair<std::pair<uint64_t, int64_t>, BlockId>> c;
+        for (const BlockId& id : evictable_locked(o_.ram_bytes, [](const Node& n) { return !n.queued; }))
+            drop_ram_locked(id);
+    }
+
+    // The blocks whose RAM copies go, in eviction order, to bring the RAM tier to `keep` bytes or less, among the
+    // ones `may` accepts; fewer when the accepted ones are not enough.
+    template<class May>
+    std::vector<BlockId> evictable_locked(uint64_t keep, May may) const {
+        if (ram_bytes_ <= keep) return {};
+        std::vector<std::pair<EvictKey, BlockId>> c;
         for (const auto& [id, n] : nodes_)
-            if (n.ram && !n.queued) c.push_back({{n.last_use, -(int64_t) n.depth}, id});
+            if (n.ram && may(n)) c.push_back({evict_key(n), id});
         std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (const auto& [_, id] : c) {
-            if (ram_bytes_ <= o_.ram_bytes) break;
-            auto it = nodes_.find(id);
-            it->second.ram.reset();
-            ram_bytes_ -= block_bytes_;
-            ++st_.ram_evictions;
-            if (!it->second.on_disk) nodes_.erase(it);
+        const size_t need = (size_t) ((ram_bytes_ - keep + block_bytes_ - 1) / block_bytes_);
+        std::vector<BlockId> out;
+        for (size_t i = 0; i < c.size() && i < need; ++i) out.push_back(c[i].second);
+        return out;
+    }
+
+    void drop_ram_locked(const BlockId& id) {
+        auto it = nodes_.find(id);
+        it->second.ram.reset();
+        ram_bytes_ -= block_bytes_;
+        ++st_.ram_evictions;
+        if (!it->second.on_disk) forget_locked(it);
+    }
+
+    // The block leaves the tree: its bytes leave the tiers' counts and its id its parent's children.  Its own
+    // children keep their entry in kids_.
+    void forget_locked(std::unordered_map<BlockId, Node, BlockIdHash>::iterator it) {
+        const Node& n = it->second;
+        if (n.ram) ram_bytes_ -= block_bytes_;
+        if (n.on_disk) disk_bytes_ -= block_bytes_;
+        if (auto k = kids_.find(n.parent); k != kids_.end()) {
+            std::vector<BlockId>& v = k->second;
+            v.erase(std::remove(v.begin(), v.end(), it->first), v.end());
+            if (v.empty()) kids_.erase(k);
         }
+        nodes_.erase(it);
+    }
+
+    // Room in the RAM budget for one more block ranked `key`, made only of blocks that rank before it, are on disk,
+    // and whose rows nothing outside the RAM tier holds (a fetch in flight, a caller): whether there is, and with
+    // `take`, the room made.
+    bool room_locked(const EvictKey& key, bool take) {
+        if (o_.ram_bytes < block_bytes_) return false;
+        const uint64_t keep = o_.ram_bytes - block_bytes_;
+        if (ram_bytes_ <= keep) return true;
+        const std::vector<BlockId> c = evictable_locked(
+            keep, [&](const Node& n) { return n.on_disk && n.ram.use_count() == 1 && evict_key(n) < key; });
+        if ((uint64_t) c.size() * block_bytes_ < ram_bytes_ - keep) return false;
+        if (take)
+            for (const BlockId& id : c) drop_ram_locked(id);
+        return true;
+    }
+
+    // The child of `at` used most recently: the latest last use, then more uses, then the larger id.
+    bool next_child_locked(const BlockId& at, BlockId& out) const {
+        const auto k = kids_.find(at);
+        if (k == kids_.end()) return false;
+        const Node* best = nullptr;
+        for (const BlockId& id : k->second) {
+            const auto it = nodes_.find(id);
+            if (it == nodes_.end()) continue;
+            const Node& n = it->second;
+            if (!best ||
+                std::tie(n.last_use, n.uses, id.hi, id.lo) > std::tie(best->last_use, best->uses, out.hi, out.lo)) {
+                best = &n;
+                out = id;
+            }
+        }
+        return best != nullptr;
     }
 
     bool load_index(std::string& why) {
@@ -460,6 +545,8 @@ private:
             n.sum = r.sum;
             disk_bytes_ += r.len;
         }
+        for (const auto& [id, n] : nodes_)
+            if (!n.parent.null()) kids_[n.parent].push_back(id);
         if (off < (uint64_t) size && ::ftruncate(index_fd_, (off_t) off) != 0) {
             why = "cannot cut the torn tail of " + path;
             return false;
@@ -627,17 +714,49 @@ private:
         }
     }
 
-    // The fetcher: the blocks of a fetch that are not in RAM, read in order, checked against their checksum.
+    // A block's rows from its segment, checked against their checksum.  Null when they cannot be read or the checksum
+    // is wrong: the block then leaves the tree.  Takes the mutex only for that, and not while it logs.
+    Rows read_block(const BlockId& id, const Node& meta) {
+        auto buf = make_rows(meta.len);
+        const int fd = seg_fd(meta.seg, false);
+        if (fd >= 0 && pread_all(fd, buf->data(), buf->size(), meta.off) &&
+            xxh64(buf->data(), buf->size(), kSeedSum) == meta.sum)
+            return buf;
+        {
+            std::lock_guard<std::mutex> l(m_);
+            ++st_.fetch_bad;
+            // its descendants stay in the tree, unreachable from the root; the ones only in RAM leave with their
+            // RAM copy
+            if (auto it = nodes_.find(id); it != nodes_.end()) forget_locked(it);
+        }
+        say("block at depth %u: %s; it leaves the cache", meta.depth,
+            fd < 0 ? "its segment cannot be opened" : "unreadable or its checksum is wrong");
+        return nullptr;
+    }
+
+    // The fetcher: the blocks of a fetch that are not in RAM, read in order, checked against their checksum.  With no
+    // fetch queued, a prefetch's walk.
     void fetch_loop() {
         background_priority();
         for (;;) {
             std::shared_ptr<FetchImpl> f;
+            PrefetchJob job;
             {
                 std::unique_lock<std::mutex> l(m_);
-                fcv_.wait(l, [&] { return quit_ || !fq_.empty(); });
+                fcv_.wait(l, [&] { return quit_ || !fq_.empty() || !pq_.empty(); });
                 if (quit_) return;
-                f = fq_.front();
-                fq_.pop_front();
+                if (fq_.empty()) {
+                    job = pq_.front();
+                    pq_.pop_front();
+                    prefetching_ = true;
+                } else {
+                    f = fq_.front();
+                    fq_.pop_front();
+                }
+            }
+            if (!f) {
+                prefetch_walk(job);
+                continue;
             }
             const Clock::time_point t0 = Clock::now();
             for (size_t i = 0; i < f->size(); ++i) {
@@ -662,28 +781,14 @@ private:
                     f->give(i, nullptr);
                     break;
                 }
-                auto buf = make_rows(meta.len);
-                const int fd = seg_fd(meta.seg, false);
-                const bool ok = fd >= 0 && pread_all(fd, buf->data(), buf->size(), meta.off) &&
-                                xxh64(buf->data(), buf->size(), kSeedSum) == meta.sum;
-                std::lock_guard<std::mutex> l(m_);
-                if (!ok) {
-                    ++st_.fetch_bad;
-                    say("block at depth %u: %s; it leaves the cache", meta.depth,
-                        fd < 0 ? "its segment cannot be opened" : "unreadable or its checksum is wrong");
-                    // its descendants stay, unreachable, until the RAM tier lets them go
-                    auto it = nodes_.find(id);
-                    if (it != nodes_.end()) {
-                        if (it->second.ram) ram_bytes_ -= block_bytes_;
-                        if (it->second.on_disk) disk_bytes_ -= block_bytes_;
-                        nodes_.erase(it);
-                    }
+                const Rows r = read_block(id, meta);
+                if (!r) {
                     f->give(i, nullptr);
                     break;
                 }
+                std::lock_guard<std::mutex> l(m_);
                 ++st_.fetch_disk;
                 auto it = nodes_.find(id);
-                Rows r = buf;
                 if (it != nodes_.end() && !it->second.ram) {
                     it->second.ram = r;
                     ram_bytes_ += block_bytes_;
@@ -693,6 +798,52 @@ private:
             }
             f->busy_ms_.store(ms_since(t0));
         }
+    }
+
+    // A prefetch's walk, one block a step: down to the child of job.at used most recently.  A block in RAM is ranked
+    // at the prefetch's stamp; one only on disk is read when the RAM budget has room for it, and then ranked so.
+    // Ends at a block missing, unreadable or without room, after job.left blocks, or at quit; a fetch queued
+    // meanwhile sends the rest of the walk back to the head of the prefetch queue.
+    void prefetch_walk(PrefetchJob job) {
+        // room for a block of the walk is made of blocks that rank before the prefetch() call
+        const auto rank = [&](const Node& n) { return EvictKey{job.stamp, -(int64_t) n.depth}; };
+        for (; job.left > 0; --job.left) {
+            BlockId id;
+            Node meta;
+            {
+                std::lock_guard<std::mutex> l(m_);
+                if (quit_) break;
+                if (!fq_.empty()) {
+                    pq_.push_front(job);
+                    prefetching_ = false;
+                    return;
+                }
+                if (!next_child_locked(job.at, id)) break;
+                job.at = id;
+                Node& n = nodes_.at(id);
+                if (n.ram) {
+                    n.prefetched_at = std::max(n.prefetched_at, job.stamp);
+                    continue;
+                }
+                if (!n.on_disk || !room_locked(rank(n), false)) break;
+                meta = n;
+            }
+            const Rows r = read_block(id, meta);
+            if (!r) break;
+            std::lock_guard<std::mutex> l(m_);
+            auto it = nodes_.find(id);
+            if (it == nodes_.end()) break;
+            Node& n = it->second;
+            if (!n.ram) {
+                if (!room_locked(rank(n), true)) break;
+                n.ram = r;
+                ram_bytes_ += block_bytes_;
+                ++st_.prefetched;
+            }
+            n.prefetched_at = std::max(n.prefetched_at, job.stamp);
+        }
+        std::lock_guard<std::mutex> l(m_);
+        prefetching_ = false;
     }
 
     BlockCacheOptions o_;
@@ -710,6 +861,10 @@ private:
     ProviderStats st_;
     std::deque<BlockId> wq_;
     std::deque<std::shared_ptr<FetchImpl>> fq_;
+    std::deque<PrefetchJob> pq_;
+    bool prefetching_ = false;   // the fetcher is on a prefetch's walk
+    // the children of each block id that has some, kept with the nodes: a node's id is in kids_[its parent]
+    std::unordered_map<BlockId, std::vector<BlockId>, BlockIdHash> kids_;
 
     // the writer's and the fetcher's files (seg_fd_ is shared: wfd_m_ guards it)
     std::mutex wfd_m_;

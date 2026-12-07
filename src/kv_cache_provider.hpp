@@ -81,8 +81,11 @@ struct ProviderStats {
     uint64_t nodes = 0, ram_nodes = 0, disk_nodes = 0, from_replay = 0;
     uint64_t ram_bytes = 0, disk_bytes = 0;
     uint64_t puts = 0, put_dropped = 0, writes = 0, write_errors = 0, ram_evictions = 0;
-    uint64_t fetch_ram = 0, fetch_disk = 0, fetch_bad = 0;
-    uint64_t queued = 0;   ///< puts not on disk yet
+    uint64_t fetch_ram = 0, fetch_disk = 0;
+    uint64_t fetch_bad = 0;         ///< blocks a fetch or a prefetch found unreadable: they left the tree
+    uint64_t queued = 0;            ///< puts not on disk yet
+    uint64_t prefetched = 0;        ///< blocks prefetch() brought from disk to RAM
+    uint64_t prefetch_queued = 0;   ///< prefetch() walks not finished
 };
 
 class KvCacheProvider {
@@ -98,6 +101,16 @@ public:
     virtual bool has(const BlockId& b) const = 0;
     /// Bring the rows of the blocks to RAM, in order, on the cache's own thread.  Returns at once.
     virtual std::shared_ptr<Fetch> fetch(const std::vector<BlockId>& blocks) = 0;
+    /// Bring to RAM, on the cache's own thread, the blocks most likely needed after block `from`: its child used most
+    /// recently, then that block's child used most recently, and so on, max_blocks blocks at most; the ones only on
+    /// disk are read.  Returns at once.  A prefetch is not a use: it changes no block's last use.  It neither blocks
+    /// nor reorders puts and fetches: put() and fetch() wait for map work at most, puts reach the disk in their order,
+    /// and fetches go first (a prefetch starts when no fetch is queued and gives way to one between two of its
+    /// blocks).  The walk ends at the first block that is missing, unreadable, or without room in the RAM budget;
+    /// room is made only of blocks kept on disk, neither used nor prefetched since the prefetch() call, whose rows
+    /// nothing outside the cache holds (a fetch in flight, a caller).  Nothing happens for an unknown `from` or
+    /// max_blocks == 0.  The default does nothing.
+    virtual void prefetch(const BlockId& /*from*/, size_t /*max_blocks*/) {}
     /// Keep a block: its id, its parent's (null for block 0), its depth (block index), flags, and its rows.  Returns
     /// at once; the write to disk is deferred to the cache's thread, and a write error stays there.
     virtual void put(const BlockId& b, const BlockId& parent, uint32_t depth, uint8_t flags, Rows rows) = 0;

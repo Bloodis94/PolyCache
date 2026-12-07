@@ -6,7 +6,8 @@
 //
 // Session::generate() drives it as it drives Conversations: resume() puts the engine at the place the prompt is
 // read from, inside() and read() see the prompt read, before(at, last) is where a prompt's last token is about to
-// go in.  After the request, commit() gives the cache the new whole blocks.
+// go in.  After the request, commit() gives the cache the new whole blocks and, with set_prefetch_blocks(n), asks it
+// to prefetch up to n blocks below the last whole block of the live sequence.
 //
 // Anchors: exact recurrent states kept in RAM (never on disk, never in the tree), so that several conversations
 // that take turns each find theirs.  An anchor at place p holds the state at p, the id of the block before p and
@@ -68,6 +69,7 @@ public:
         int64_t seen = -1;   // STRATA_BLOCK_SEEN: the longest prefix shared with an earlier sequence
         size_t put_blocks = 0, put_from_replay = 0, inline_put_blocks = 0;
         double put_ms = 0, inline_put_ms = 0;
+        size_t prefetch_asked = 0;   // max_blocks of the prefetch() commit() asked for (0: none)
         // STRATA_BLOCK_VERIFY=1
         int verified = 0;              // 1 checked
         size_t blocks_same = 0, blocks_checked = 0;
@@ -193,6 +195,10 @@ public:
     /// and handed to put().  The rows are exact everywhere in [0, seq) now (the replay's own went back).
     void commit();
 
+    /// The blocks commit() asks the cache to prefetch below the last whole block of the live sequence: the
+    /// continuation used most recently, when the tree has one (0, the default: none asked).
+    void set_prefetch_blocks(size_t n) { prefetch_blocks_ = n; }
+
     const Report& report() const { return rep_; }
 
     /// One log line for the request (prompt_ms: generate()'s prompt time, which includes resume()).
@@ -225,6 +231,11 @@ public:
         if (rep_.seen >= 0)
             std::fprintf(log_, "strata-poly: block cache: seen: %lld of the %lld tokens were in an earlier sequence\n",
                          (long long) rep_.seen, (long long) rep_.n);
+        if (rep_.prefetch_asked)
+            std::fprintf(log_, "strata-poly: block cache: prefetch: up to %zu blocks below the sequence's last whole "
+                               "block asked; %llu blocks brought from disk by prefetches so far, %llu walks pending\n",
+                         rep_.prefetch_asked, (unsigned long long) st.prefetched,
+                         (unsigned long long) st.prefetch_queued);
         if (rep_.tip_save2_ms >= 0)
             std::fprintf(log_, "strata-poly: block cache: tip state saved again at once in %.1f ms\n", rep_.tip_save2_ms);
         if (rep_.verified)
@@ -371,6 +382,7 @@ private:
     }
     bool turn_states_;
     bool verify_ = false, tip_twice_ = false, seen_on_ = false;   // STRATA_BLOCK_VERIFY, _TIP_TWICE, _SEEN
+    size_t prefetch_blocks_ = 0;
 
     std::vector<int32_t> seq_;        // the live sequence: its rows are in the engine
     bool state_ok_ = true;            // the engine's state is the one at the end of seq_
@@ -624,9 +636,11 @@ template<class E>
 void BlockResume<E>::commit() {
     const Clock::time_point t0 = Clock::now();
     const int64_t blocks = (int64_t) seq_.size() / grain_;
+    BlockId last;   // the live sequence's last whole block (null: none)
     if (blocks > 0) {
         const std::vector<BlockId> chain = p_.chain(seq_.data(), (size_t) (blocks * grain_));
         for (int64_t j = 0; j < blocks; ++j) rep_.put_blocks += put_block(chain, j) ? 1 : 0;
+        last = chain.back();
     }
     rep_.put_ms = ms_since(t0);
     // the state at the end of the answer: the conversation's next turn starts with the prompt and the answer
@@ -647,6 +661,10 @@ void BlockResume<E>::commit() {
                         seen_.end());
             seen_.push_back(seq_);
         }
+    }
+    if (prefetch_blocks_ > 0 && !last.null()) {
+        p_.prefetch(last, prefetch_blocks_);
+        rep_.prefetch_asked = prefetch_blocks_;
     }
 }
 
